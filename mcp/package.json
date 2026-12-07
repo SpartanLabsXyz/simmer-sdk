@@ -41,6 +41,9 @@
   "engines": {
     "node": ">=22.6.0"
   },
+  "overrides": {
+    "cross-spawn": "7.1.1"
+  },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
     "zod": "^4.4.3"
