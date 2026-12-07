@@ -1,6 +1,6 @@
 {
   "name": "simmer-mcp",
-  "version": "3.5.13",
+  "version": "3.5.14",
   "description": "MCP server for Simmer — skill discovery, execution, autoresearch, and AI market tools",
   "type": "module",
   "repository": {
@@ -40,6 +40,9 @@
   "license": "MIT",
   "engines": {
     "node": ">=22.6.0"
+  },
+  "overrides": {
+    "cross-spawn": "7.1.1"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
