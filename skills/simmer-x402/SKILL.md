@@ -3,7 +3,7 @@ name: simmer-x402
 description: Make x402 payments, handle HTTP 402 Payment Required responses, check Base wallet balances, or access Simmer premium endpoints and other paid APIs. Uses USDC on Base.
 metadata:
   author: Simmer (@simmer_markets)
-  version: "1.0.10"
+  version: "1.0.11"
   displayName: x402 Payments
   difficulty: advanced
 ---
