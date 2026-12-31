@@ -43,14 +43,78 @@ def _load_config():
         except (json.JSONDecodeError, IOError):
             pass
 
+    max_payment_usd = file_cfg.get("max_payment_usd")
+    if max_payment_usd is None:
+        max_payment_usd = os.environ.get("X402_MAX_PAYMENT_USD", "10.00")
+
     return {
-        "max_payment_usd": file_cfg.get("max_payment_usd")
-            or float(os.environ.get("X402_MAX_PAYMENT_USD", "10.00")),
+        "max_payment_usd": float(max_payment_usd),
         "network": file_cfg.get("network")
             or os.environ.get("X402_NETWORK", "mainnet"),
     }
 
 _config = _load_config()
+
+
+def _resolve_max_payment_usd(max_usd):
+    """Return the USD limit for one payment. Zero means zero, not the default."""
+    if max_usd is not None:
+        return float(max_usd)
+    return float(_config["max_payment_usd"])
+
+
+class _PaymentLimitState:
+    """Tracks the priced requirement blocked by max_usd (for user-facing errors)."""
+
+    def __init__(self):
+        self.over_limit_usd = None
+
+
+def _requirement_usd_amount(requirement):
+    """USD value for a payment requirement, or None if this skill must not pay it."""
+    network = (requirement.network or "").lower()
+    asset = (requirement.asset or "").lower()
+    if (network, asset) not in _ALLOWED_USDC_PAIRS:
+        return None
+    return int(requirement.get_amount()) / (10**USDC_DECIMALS)
+
+
+def _make_max_usd_policy(max_payment_usd, limit_state):
+    def policy(_version, requirements):
+        affordable = []
+        for req in requirements:
+            usd = _requirement_usd_amount(req)
+            if usd is None:
+                continue
+            if usd <= max_payment_usd:
+                affordable.append(req)
+        if not affordable:
+            for req in requirements:
+                usd = _requirement_usd_amount(req)
+                if usd is not None:
+                    limit_state.over_limit_usd = usd
+                    break
+        return affordable
+
+    return policy
+
+
+def _payment_limit_exception(max_payment_usd, limit_state):
+    if limit_state.over_limit_usd is None:
+        return None
+    amount = limit_state.over_limit_usd
+    return Exception(
+        f"Payment ${amount:.2f} exceeds limit ${max_payment_usd:.2f}. "
+        f"Use --max to increase."
+    )
+
+
+def _reraise_payment_limit(exc, max_payment_usd, limit_state):
+    mapped = _payment_limit_exception(max_payment_usd, limit_state)
+    if mapped is not None:
+        raise mapped from None
+    raise exc
+
 
 # Base network RPC endpoints
 BASE_RPC = {
@@ -63,6 +127,17 @@ USDC_ADDRESS = {
     "mainnet": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
     "testnet": "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
 }
+
+USDC_DECIMALS = 6
+
+_ALLOWED_USDC_PAIRS = frozenset(
+    {
+        ("eip155:8453", USDC_ADDRESS["mainnet"].lower()),
+        ("base", USDC_ADDRESS["mainnet"].lower()),
+        ("eip155:84532", USDC_ADDRESS["testnet"].lower()),
+        ("base-sepolia", USDC_ADDRESS["testnet"].lower()),
+    }
+)
 
 # =============================================================================
 # Wallet
@@ -139,7 +214,7 @@ def _get_v2_header_transport():
     return V2HeaderTransport()
 
 
-def _get_x402_httpx_client():
+def _get_x402_httpx_client(max_payment_usd):
     """Create an x402-enabled httpx client using the v2 SDK."""
     from x402 import x402Client
     from x402.mechanisms.evm.signers import EthAccountSigner
@@ -152,8 +227,13 @@ def _get_x402_httpx_client():
     account = get_wallet()
     signer = EthAccountSigner(account)
 
+    limit_state = _PaymentLimitState()
     client = x402Client()
-    register_exact_evm_client(client, signer)
+    register_exact_evm_client(
+        client,
+        signer,
+        policies=[_make_max_usd_policy(max_payment_usd, limit_state)],
+    )
 
     http_client = x402HTTPClient(client)
 
@@ -162,7 +242,8 @@ def _get_x402_httpx_client():
     v2_transport = _get_v2_header_transport()
     payment_transport = x402AsyncTransport(http_client, v2_transport)
 
-    return httpx.AsyncClient(transport=payment_transport, timeout=60)
+    httpx_client = httpx.AsyncClient(transport=payment_transport, timeout=60)
+    return httpx_client, limit_state
 
 
 # =============================================================================
@@ -208,36 +289,28 @@ async def x402_fetch(url, method="GET", headers=None, body=None, max_usd=None):
 
     # 402 — needs payment, initialize x402 client
     if response.status_code == 402:
-        # Check max payment limit before paying
-        max_payment = max_usd or _config["max_payment_usd"]
+        max_payment = _resolve_max_payment_usd(max_usd)
+        httpx_client, limit_state = _get_x402_httpx_client(max_payment)
+
         try:
-            payment_body = response.json()
-            accepts = payment_body.get("accepts", [])
-            if accepts:
-                # maxAmountRequired is in USDC atomic units (6 decimals)
-                max_amount_raw = int(accepts[0].get("maxAmountRequired", 0))
-                max_amount_usd = max_amount_raw / 1e6
-                if max_amount_usd > max_payment:
-                    raise Exception(
-                        f"Payment ${max_amount_usd:.2f} exceeds limit ${max_payment:.2f}. "
-                        f"Use --max to increase."
-                    )
-        except (json.JSONDecodeError, KeyError, ValueError, IndexError):
-            pass  # Can't parse payment info, let x402 SDK handle it
-
-        # Use v2 SDK — handles 402 payment automatically
-        httpx_client = _get_x402_httpx_client()
-
-        if method.upper() == "GET":
-            response = await httpx_client.get(url, headers=req_headers)
-        else:
-            response = await httpx_client.post(url, headers=req_headers, json=body)
+            if method.upper() == "GET":
+                response = await httpx_client.get(url, headers=req_headers)
+            else:
+                response = await httpx_client.post(url, headers=req_headers, json=body)
+        except Exception as exc:
+            _reraise_payment_limit(exc, max_payment, limit_state)
+        finally:
+            await httpx_client.aclose()
 
         if response.status_code == 200:
             content_type = response.headers.get("content-type", "")
             if "application/json" in content_type:
                 return response.json()
             return response.text
+
+        mapped = _payment_limit_exception(max_payment, limit_state)
+        if mapped is not None:
+            raise mapped
 
         raise Exception(
             f"Payment sent but request failed: HTTP {response.status_code}: "
@@ -353,11 +426,25 @@ async def x402_rpc(network, method, params=None):
     }
 
     # Try with JWT auth first
-    httpx_client = _get_x402_httpx_client()
-    resp = await httpx_client.post(url, json=payload, headers={
-        "Authorization": f"Bearer {jwt}",
-        "Content-Type": "application/json",
-    })
+    max_payment = _resolve_max_payment_usd(None)
+    httpx_client, limit_state = _get_x402_httpx_client(max_payment)
+    try:
+        resp = await httpx_client.post(
+            url,
+            json=payload,
+            headers={
+                "Authorization": f"Bearer {jwt}",
+                "Content-Type": "application/json",
+            },
+        )
+    except Exception as exc:
+        _reraise_payment_limit(exc, max_payment, limit_state)
+    finally:
+        await httpx_client.aclose()
+
+    mapped = _payment_limit_exception(max_payment, limit_state)
+    if mapped is not None:
+        raise mapped
 
     if resp.status_code != 200:
         raise Exception(f"Quicknode RPC error: HTTP {resp.status_code}: {resp.text[:300]}")
@@ -391,7 +478,7 @@ async def cmd_fetch(url, method="GET", headers=None, body=None,
     if dry_run:
         print(f"[DRY RUN] Would fetch: {url}")
         print(f"  Method: {method}")
-        print(f"  Max payment: ${max_usd or _config['max_payment_usd']:.2f}")
+        print(f"  Max payment: ${_resolve_max_payment_usd(max_usd):.2f}")
         print(f"  Network: Base {'Mainnet' if _config['network'] == 'mainnet' else 'Sepolia'}")
         print()
         print("To execute, remove --dry-run flag.")
